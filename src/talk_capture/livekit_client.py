@@ -28,10 +28,17 @@ from talk_capture.audio import TARGET_RATE, Pcm16Frame
 
 logger = logging.getLogger(__name__)
 
-# Waits before rejoining after the SDK gave up on the connection. Its own
-# reconnects cover a network blip; these cover a LiveKit restart or a long
-# outage, each attempt with whatever token the integration issued last.
+# Waits before rejoining after the SDK gave up on the connection. These cover
+# a LiveKit restart or a long outage, each attempt with whatever token the
+# integration issued last.
 REJOIN_DELAYS_S = (2, 5, 10, 30)
+# The SDK's own reconnect is not trusted to keep the microphones. A full
+# reconnect gives the server a new session with no subscriptions, and with
+# auto_subscribe off nothing asks for the tracks that were already published:
+# their streams go on yielding zeros, indistinguishable from mute. Every
+# microphone published before 06:34:53 on 2026-12-18 was lost for the rest of
+# the daily that way. So after any reconnect the driver leaves and joins anew
+# at once, which subscribes everything in the room, as the first join does.
 # Other capture services join hidden too; they are not people.
 CAPTURE_IDENTITY_PREFIX = "voxonta:"
 
@@ -70,6 +77,8 @@ class LiveKitClient:
         self._room = None
         self._gone = asyncio.Event()
         self._stopping = False
+        # Set when the SDK reconnected on its own: rejoin without waiting.
+        self._rejoin_now = False
 
     # ── joining ───────────────────────────────────────────────────────
 
@@ -87,6 +96,10 @@ class LiveKitClient:
                 logger.warning("LiveKit join failed for %s: %s", self.room_token, e)
             if self._stopping:
                 return
+            if self._rejoin_now:
+                self._rejoin_now = False
+                logger.info("rejoining %s now", self.room_token)
+                continue
             delay = REJOIN_DELAYS_S[min(attempt, len(REJOIN_DELAYS_S) - 1)]
             attempt += 1
             logger.info("rejoining %s in %ds", self.room_token, delay)
@@ -100,15 +113,18 @@ class LiveKitClient:
         await self._close_room()
         self._gone = asyncio.Event()
         room = self._rtc.Room()
+        self._room = room
         room.on("participant_connected", self._on_participant)
         room.on("track_published", self._on_published)
         room.on("track_subscribed", self._on_subscribed)
         room.on("track_unsubscribed", self._on_unsubscribed)
-        room.on("disconnected", self._on_disconnected)
+        # Bound to this room: a late event from a room already left must not
+        # end the one that replaced it.
+        room.on("disconnected", lambda reason=None: self._on_disconnected(room, reason))
+        room.on("reconnected", lambda: self._on_reconnected(room))
         # Subscribing is ours to decide: video and screen-share audio are of
         # no use and cost bandwidth and decoding.
         await room.connect(url, token, options=self._rtc.RoomOptions(auto_subscribe=False))
-        self._room = room
         logger.info("joined LiveKit room for %s (%d already there)",
                     self.room_token, len(room.remote_participants))
         for participant in list(room.remote_participants.values()):
@@ -116,9 +132,19 @@ class LiveKitClient:
             for publication in list(participant.track_publications.values()):
                 self._on_published(publication, participant)
 
-    def _on_disconnected(self, reason=None) -> None:
+    def _on_disconnected(self, room, reason=None) -> None:
+        if room is not self._room:
+            return
         if not self._stopping:
             logger.warning("LiveKit dropped %s: %s", self.room_token, reason)
+        self._gone.set()
+
+    def _on_reconnected(self, room) -> None:
+        if room is not self._room or self._stopping:
+            return
+        logger.warning("LiveKit reconnected %s on its own; joining anew to "
+                       "subscribe every microphone again", self.room_token)
+        self._rejoin_now = True
         self._gone.set()
 
     # ── tracks ────────────────────────────────────────────────────────

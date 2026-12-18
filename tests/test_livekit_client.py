@@ -331,6 +331,49 @@ def test_a_dropped_connection_is_rejoined_with_the_latest_token(monkeypatch):
     assert driver.get_call_participants() == ["Боб"]
 
 
+def test_after_the_sdk_reconnects_on_its_own_every_microphone_is_asked_for_again(monkeypatch):
+    # 2026-12-18: the SDK's full reconnect left the server with a session that
+    # had no subscriptions; every microphone published before it went unheard
+    # for the rest of the call. The driver now joins anew at once instead.
+    monkeypatch.setattr(livekit_client, "REJOIN_DELAYS_S", (3600,))
+
+    async def go():
+        bob = Publication("TR_BOB")
+        driver, task, _ = await joined(call(), Participant(BOB, bob))
+        bob.subscribed = False  # what the new server session knows of it
+        Room.made[-1].emit("reconnected")
+        for _ in range(10):
+            await asyncio.sleep(0)
+        rooms, subscribed = list(Room.made), bob.subscribed
+        await leave(driver, task)
+        return rooms, subscribed
+
+    rooms, subscribed = run(go())
+    assert len(rooms) == 2, "rejoined without the rejoin delay"
+    assert rooms[0].disconnected
+    assert subscribed
+
+
+def test_a_late_event_from_a_room_already_left_does_not_end_the_new_one(monkeypatch):
+    monkeypatch.setattr(livekit_client, "REJOIN_DELAYS_S", (0,))
+
+    async def go():
+        driver, task, _ = await joined(call(), Participant(BOB, Publication("TR_1")))
+        old = Room.made[-1]
+        old.emit("reconnected")
+        for _ in range(10):
+            await asyncio.sleep(0)
+        old.emit("disconnected", "CLIENT_INITIATED")
+        old.emit("reconnected")
+        for _ in range(10):
+            await asyncio.sleep(0)
+        rooms = list(Room.made)
+        await leave(driver, task)
+        return rooms
+
+    assert len(run(go())) == 2
+
+
 def test_leaving_stops_the_streams_and_the_room():
     async def go():
         driver, task, _ = await joined(call(), Participant(BOB, Publication("TR_1")))
