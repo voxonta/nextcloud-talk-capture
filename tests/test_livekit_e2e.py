@@ -182,3 +182,48 @@ def test_a_call_on_a_real_server(monkeypatch):
     assert CAROL not in heard and CAROL not in driver.speakers
     assert sorted(driver.get_call_participants()) == ["bob", "carol", "dan", "Алиса"]
     assert driver.get_uncaptured_participants() == []
+
+
+def test_a_full_reconnect_keeps_every_microphone(monkeypatch):
+    # 2026-12-18: the SDK reconnected in full, the server gave it a session
+    # with no subscriptions, and microphones published before that went
+    # unheard for the rest of the call.
+    if not hasattr(rtc.Room, "simulate_scenario"):
+        pytest.skip("this SDK cannot force a full reconnect")
+    monkeypatch.setattr(livekit_client, "REJOIN_DELAYS_S", (1,))
+    mic = rtc.TrackSource.SOURCE_MICROPHONE
+
+    async def go():
+        people = [await join(ALICE, (mic, 440))]
+        heard = {}
+
+        async def on_frame(identity, frame):
+            heard.setdefault(identity, []).append(frame.pcm16)
+
+        info = CallInfo("!daily:example.org", "Дейли", 2, 1, session_id="e2e",
+                        platform="livekit", source="element-call", details={
+                            "livekit": {"url": URL, "room": ROOM, "token": ours()},
+                            "members": {}})
+        driver = make_driver(SimpleNamespace(nc_url=""), info, on_frame)
+        task = asyncio.create_task(driver.connect_and_join())
+        try:
+            await until(lambda: len(heard.get(ALICE, [])) > 100)
+            people.append(await join(BOB, (mic, 300)))       # after we joined
+            await until(lambda: len(heard.get(BOB, [])) > 100)
+
+            await driver._room.simulate_scenario(
+                rtc.SimulateScenarioKind.SIMULATE_FULL_RECONNECT)
+            await asyncio.sleep(3)
+            alice, bob = len(heard[ALICE]), len(heard[BOB])
+            await until(lambda: len(heard[ALICE]) > alice + 100
+                        and len(heard[BOB]) > bob + 100)
+        finally:
+            await driver.disconnect()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            for room in people:
+                for pusher in room.pushers:
+                    pusher.cancel()
+                await room.disconnect()
+
+    asyncio.run(go())
